@@ -2,7 +2,7 @@ name: Build iOS overlay
 on: [push, workflow_dispatch]
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - run: bash build.sh
