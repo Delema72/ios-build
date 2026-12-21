@@ -1,0 +1,13 @@
+name: Build iOS overlay
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RROOverlay
+          path: RROOverlay.dylib
+          if-no-files-found: error
