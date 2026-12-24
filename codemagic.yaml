@@ -1,0 +1,23 @@
+workflows:
+  rro-diagnostics:
+    name: RRO 1.43 diagnostics ARM64
+    instance_type: mac_mini_m2
+    max_build_duration: 15
+    environment:
+      xcode: latest
+    scripts:
+      - name: Check Xcode and iOS SDK
+        script: |
+          set -e
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Build ARM64 iOS diagnostic dylib
+        script: |
+          set -e
+          bash build.sh
+          xcrun lipo RROOverlay.dylib -verify_arch arm64
+          xcrun vtool -show-build RROOverlay.dylib | tee binary-platform.txt
+          grep -Eq 'platform[[:space:]]+IOS([[:space:]]|$)' binary-platform.txt
+    artifacts:
+      - RROOverlay.dylib
+      - binary-platform.txt
