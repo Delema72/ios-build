@@ -1,0 +1,21 @@
+name: Build standalone Vehicle Lab
+on:
+  push:
+    branches: [vehicle-lab-standalone]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VehicleLab-unsigned
+          path: |
+            output/VehicleLab.ipa
+            output/binary-platform.txt
+          if-no-files-found: error
