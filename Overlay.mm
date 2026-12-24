@@ -15,6 +15,7 @@ static void record(NSString *message) {
     if (!events) events = [NSMutableArray array];
     [events addObject:[NSString stringWithFormat:@"%.2fs  %@", CACurrentMediaTime()-startedAt, message]];
     if (events.count > 64) [events removeObjectAtIndex:0];
+    NSLog(@"[RRO diagnostics] %@", message);
 }
 static double residentMiB() {
     mach_task_basic_info_data_t info = {};
@@ -42,6 +43,7 @@ static const char *thermalLabel() {
     CFTimeInterval lastSample;
     double memory;
     BOOL ready;
+    BOOL rendered;
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -106,6 +108,7 @@ static const char *thermalLabel() {
     [enc endEncoding];
     [cmd presentDrawable:drawable];
     [cmd commit];
+    if (!rendered) { rendered=YES; record(@"First Metal frame rendered"); }
 }
 - (void)dealloc {
     if (ctx) {
@@ -129,48 +132,110 @@ static UIButton *makeButton(NSString *title,CGRect frame) {
     b.autoresizingMask=UIViewAutoresizingFlexibleRightMargin|UIViewAutoresizingFlexibleBottomMargin;
     return b;
 }
+static UIWindow *diagnosticWindow() {
+    UIApplication *app=UIApplication.sharedApplication;
+    UIWindow *fallback=nil;
+    for (UIScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] ||
+            (scene.activationState!=UISceneActivationStateForegroundActive &&
+             scene.activationState!=UISceneActivationStateForegroundInactive)) continue;
+        for (UIWindow *w in ((UIWindowScene*)scene).windows) {
+            if (w.hidden || w.alpha<=0 || !w.rootViewController) continue;
+            if (w.isKeyWindow) return w;
+            if (!fallback && w.windowLevel==UIWindowLevelNormal) fallback=w;
+        }
+    }
+    if (fallback) return fallback;
+    // Unity applications may use the pre-scene UIApplication lifecycle.
+    #pragma clang diagnostic push
+    #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    for (UIWindow *w in app.windows) {
+        if (w.hidden || w.alpha<=0 || !w.rootViewController) continue;
+        if (w.isKeyWindow) return w;
+        if (!fallback && w.windowLevel==UIWindowLevelNormal) fallback=w;
+    }
+    #pragma clang diagnostic pop
+    if (fallback) return fallback;
+    id<UIApplicationDelegate> delegate=app.delegate;
+    if ([delegate respondsToSelector:@selector(window)]) {
+        UIWindow *w=delegate.window;
+        if (w && !w.hidden && w.alpha>0 && w.rootViewController) return w;
+    }
+    return nil;
+}
 static void attachOverlay() {
     if (![appVersion() isEqualToString:@"1.43"]) return;
-    UIWindow *window=nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState!=UISceneActivationStateForegroundActive) continue;
-        for (UIWindow *w in ((UIWindowScene*)scene).windows) if (w.isKeyWindow) { window=w; break; }
-        if (window) break;
+    if (UIApplication.sharedApplication.applicationState==UIApplicationStateBackground) return;
+    UIWindow *window=diagnosticWindow();
+    if (!window) return;
+    if (toggleButton.superview==window) {
+        if (overlay.superview==window) [window bringSubviewToFront:overlay];
+        [window bringSubviewToFront:toggleButton];
+        if (copyButton.superview==window) [window bringSubviewToFront:copyButton];
+        return;
     }
-    if (!window || overlay.superview==window) return;
-    [overlay removeFromSuperview]; [toggleButton removeFromSuperview]; [copyButton removeFromSuperview];
     CGFloat x=window.safeAreaInsets.left+8,y=window.safeAreaInsets.top+8;
     CGFloat width=MIN(330,window.bounds.size.width-x-window.safeAreaInsets.right-8);
     if (width<180) return;
-    overlay=[[RROView alloc] initWithFrame:CGRectMake(x,y,width,208)];
-    if (!overlay) { record(@"Metal unavailable"); return; }
-    overlay.userInteractionEnabled=NO;
-    overlay.autoresizingMask=UIViewAutoresizingFlexibleRightMargin|UIViewAutoresizingFlexibleBottomMargin;
-    [window addSubview:overlay];
-    toggleButton=makeButton(@"HUD",CGRectMake(x,y+212,68,34));
+    [overlay removeFromSuperview]; [toggleButton removeFromSuperview]; [copyButton removeFromSuperview];
+    overlay=nil;
+    // UIKit controls are created independently of Metal, so the load marker
+    // remains visible even if the ImGui renderer fails to initialize.
+    toggleButton=makeButton(@"RRO loaded",CGRectMake(x,y,112,34));
+    toggleButton.backgroundColor=[UIColor colorWithRed:0.1 green:0.45 blue:0.28 alpha:0.95];
     [toggleButton addAction:[UIAction actionWithHandler:^(__kindof UIAction *a){
+        if (!overlay) { record(@"HUD unavailable: Metal init failed"); return; }
         overlay.hidden=!overlay.hidden; overlay.paused=overlay.hidden;
         record(overlay.hidden?@"HUD hidden":@"HUD shown");
     }] forControlEvents:UIControlEventTouchUpInside];
     [window addSubview:toggleButton];
-    copyButton=makeButton(@"Copy log",CGRectMake(x+76,y+212,96,34));
+    copyButton=makeButton(@"Copy log",CGRectMake(x+120,y,96,34));
     [copyButton addAction:[UIAction actionWithHandler:^(__kindof UIAction *a){
         record(@"Log copied");
         NSString *header=[NSString stringWithFormat:@"RRO diagnostics | app %@\n",appVersion()];
         UIPasteboard.generalPasteboard.string=[header stringByAppendingString:[events componentsJoinedByString:@"\n"]];
     }] forControlEvents:UIControlEventTouchUpInside];
     [window addSubview:copyButton];
+    record(@"UIKit load marker attached");
+    overlay=[[RROView alloc] initWithFrame:CGRectMake(x,y+40,width,208)];
+    if (!overlay) {
+        [toggleButton setTitle:@"Metal failed" forState:UIControlStateNormal];
+        record(@"Metal initialization failed");
+        return;
+    }
+    overlay.userInteractionEnabled=NO;
+    overlay.autoresizingMask=UIViewAutoresizingFlexibleRightMargin|UIViewAutoresizingFlexibleBottomMargin;
+    [window addSubview:overlay];
+    [window bringSubviewToFront:toggleButton];
+    [window bringSubviewToFront:copyButton];
     record(@"HUD attached");
 }
+static NSUInteger retryGeneration;
+static void retryAttach(NSUInteger generation, NSUInteger remaining) {
+    if (generation!=retryGeneration || !remaining) return;
+    attachOverlay();
+    if (remaining>1) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.5*NSEC_PER_SEC)),
+                                  dispatch_get_main_queue(), ^{retryAttach(generation,remaining-1);});
+}
+static void scheduleAttach() {
+    retryGeneration++;
+    retryAttach(retryGeneration,40);
+}
 __attribute__((constructor)) static void start() {
+    NSLog(@"[RRO diagnostics] dylib constructor entered");
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (![appVersion() isEqualToString:@"1.43"]) return;
+        if (![appVersion() isEqualToString:@"1.43"]) {
+            NSLog(@"[RRO diagnostics] Unsupported app version %@",appVersion());
+            return;
+        }
         startedAt=CACurrentMediaTime();
         record(@"Diagnostics loaded");
         NSNotificationCenter *nc=NSNotificationCenter.defaultCenter;
-        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){record(@"App active");attachOverlay();}];
-        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){record(@"App background");}];
+        [nc addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){record(@"Launch finished");scheduleAttach();}];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){record(@"App active");scheduleAttach();}];
+        [nc addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){scheduleAttach();}];
+        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){retryGeneration++;record(@"App background");}];
         [nc addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){record([NSString stringWithFormat:@"Thermal: %s",thermalLabel()]);}];
-        attachOverlay();
+        scheduleAttach();
     });
 }
